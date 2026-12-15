@@ -1,48 +1,65 @@
 #!/bin/bash
-export DEBIAN_FRONTEND=noninteractive
+# hcpp-vscode uninstall: stop the IDE apps, remove the IDE domains and every
+# artifact this plugin added (code-server, xdbg PHP profiles, nginx includes).
+set -eo pipefail
+HESTIA_BIN=/usr/local/hestia/bin
+CS_DIR=/opt/code-server
+BASE=$(hostname -d 2>/dev/null || true)
 
-# Kill all processes running /opt/vscode/node
-echo "## Killing all processes running /opt/vscode/node"
-pkill -f "/opt/vscode/node"
+say()  { echo "## $*"; }
+warn() { echo "## WARNING: $*" >&2; }
 
-uninstall_xdebug() {
-    local version=$1
-    local version_underscore=${version//./_}
+# ---------------------------------------------------------------------------
+# Per-user cleanup: PM2 app, nginx includes, IDE domain, run dir, tmpfiles
+# ---------------------------------------------------------------------------
+USERS=$(ls /home 2>/dev/null || true)
+for u in $USERS; do
+    [ "$u" = "admin" ] && continue
+    [ -d "/home/$u" ] || continue
+    domain="vscode-$u.$BASE"
+    say "Remove VSCode for $u ($domain)"
+    # PM2 app runs under the user's nvm/pm2; delete it as that user
+    runuser -s /bin/bash -l "$u" -c "cd /home/$u && pm2 delete 'vscode | $domain' >/dev/null 2>&1; pm2 save --force >/dev/null 2>&1" >/dev/null 2>&1 || true
+    rm -f "/home/$u/conf/web/$domain/nginx.conf_vscode" "/home/$u/conf/web/$domain/nginx.ssl.conf_vscode"
+    if [ -n "$BASE" ] && [ -d "/home/$u/conf/web/$domain" ]; then
+        bin_actions=1 "$HESTIA_BIN/v-delete-web-domain" "$u" "$domain" yes >/dev/null 2>&1 || warn "could not delete $domain for $u"
+    fi
+    rm -rf "/run/vscode/$u"
+    rm -f "/usr/lib/tmpfiles.d/hcpp-vscode-$u.conf"
+    rm -f "/usr/local/hestia/data/hcpp/vscode/$u.json"
+done
 
-    echo "## Stop and disable the PHP ${version} Xdebug"
-    systemctl stop php${version}xdbg-fpm
-    systemctl disable php${version}xdbg-fpm
+rm -rf /run/vscode
+rm -rf /usr/local/hestia/data/hcpp/vscode
+rm -rf "$CS_DIR" "$CS_DIR.old" /opt/vscode
+for u in /home/*; do
+    [ -d "$u/.local/share/code-server" ] || continue
+    owner=$(stat -c '%U' "$u")
+    rm -rf "$u/.local/share/code-server" 2>/dev/null || true
+done
 
-    echo "## Remove service files"
-    rm -rf /etc/init.d/php${version}xdbg-fpm
-    rm -rf /lib/systemd/system/php${version}xdbg-fpm.service
+# ---------------------------------------------------------------------------
+# Xdebug profiles for every PHP version that has one
+# ---------------------------------------------------------------------------
+for profile in /etc/php/*xdbg; do
+    [ -d "$profile" ] || continue
+    name=$(basename "$profile")
+    version="${name%xdbg}"
+    v_under=${version//./_}
+    say "Remove Xdebug profile for PHP $version"
+    systemctl stop "php${version}xdbg-fpm" >/dev/null 2>&1 || true
+    systemctl disable "php${version}xdbg-fpm" >/dev/null 2>&1 || true
+    rm -f "/lib/systemd/system/php${version}xdbg-fpm.service"
+    rm -f "/usr/local/hestia/data/templates/web/php-fpm/PHP-${v_under}xdbg.tpl"
+    rm -rf "$profile"
+    apt-get -qq remove "php${version}-xdebug" >/dev/null 2>&1 || true
+done
+rm -f /etc/init.d/php*xdbg-fpm
+rm -rf /etc/php.pre-xdebug
 
-    echo "## Uninstall Xdebug for PHP $version"
-    apt-get -qq remove php${version}-xdebug
-
-    echo "## Remove Xdebug profile for PHP $version"
-    rm -rf /etc/php/${version}xdbg
-
-    echo "## Remove template file"
-    rm -rf /usr/local/hestia/data/templates/web/php-fpm/PHP-${version_underscore}xdbg.tpl
-
-}
-uninstall_xdebug 7.4
-uninstall_xdebug 8.0
-uninstall_xdebug 8.1
-uninstall_xdebug 8.2
-uninstall_xdebug 8.3
-
-# Clean up all vscode- user domains
-rm -rf /etc/nginx/conf.d/domains/vscode-*
-rm -rf /opt/vscode
-
-if [ -d "/etc/php.pre-xdebug" ]; then
-    rm -rf /etc/php.pre-xdebug
-fi;
-
-# Restart the services
-echo "## Reload systemd manager configuration"
-systemctl daemon-reload
-echo "## Restarting the Nginx service"
-systemctl restart nginx
+systemctl daemon-reload >/dev/null 2>&1 || true
+if /usr/sbin/nginx -t >/dev/null 2>&1; then
+    systemctl reload nginx >/dev/null 2>&1 || true
+else
+    warn "nginx -t failed; not reloading"
+fi

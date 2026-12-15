@@ -1,69 +1,52 @@
 #!/bin/bash
+# hcpp-vscode install: Xdebug pools for the PHP versions present on this box,
+# plus the latest coder/code-server in /opt/code-server. Idempotent; safe to re-run.
+set -eo pipefail
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
 
-## Exit if /etc/php.pre-xdebug exists
-if [ -d "/etc/php.pre-xdebug" ]; then
-    echo "## Xdebug is already installed"
-    exit 0
+HERE="$(cd "$(dirname "$0")" && pwd)"
+HESTIA_BIN=/usr/local/hestia/bin
+CS_DIR=/opt/code-server
+
+say()  { echo "## $*"; }
+warn() { echo "## WARNING: $*" >&2; }
+
+apt-get update -qq || warn "apt-get update failed"
+
+# ---------------------------------------------------------------------------
+# Xdebug: one extra php-fpm profile per installed PHP version
+# ---------------------------------------------------------------------------
+PHP_VERSIONS=$("$HESTIA_BIN/v-list-sys-php" json 2>/dev/null | tr -d '[]", \t' | tr '\n,' '  ' || true)
+if [ -z "$PHP_VERSIONS" ]; then
+    PHP_VERSIONS=$(ls /etc/php 2>/dev/null | grep -E '^[0-9]+\.[0-9]+$' | tr '\n' ' ' || true)
 fi
 
-## Backup /etc/php folder
-cp -r /etc/php /etc/php.pre-xdebug
-
-# Function to rename symbolic links
-link_rename() {
-    local DIR=$1
-    local OLD_PATTERN=$2
-    local NEW_PATTERN=$3
-
-    find "$DIR" -type l | while read -r line; do
-        echo "Processing: $line"
-        CUR_LINK_PATH="$(readlink "$line")"
-        if [ -z "$CUR_LINK_PATH" ]; then
-            echo "Error: Unable to read link target for $line"
-            continue
-        fi
-        NEW_LINK_PATH="${CUR_LINK_PATH/$OLD_PATTERN/$NEW_PATTERN}"
-        if [ "$CUR_LINK_PATH" != "$NEW_LINK_PATH" ]; then
-            rm "$line"
-            if [ $? -ne 0 ]; then
-                echo "Error: Failed to remove $line"
-                continue
-            fi
-            ln -s "$NEW_LINK_PATH" "$line"
-            if [ $? -ne 0 ]; then
-                echo "Error: Failed to create symbolic link $line -> $NEW_LINK_PATH"
-                continue
-            fi
-            echo "Updated: $line -> $NEW_LINK_PATH"
-        else
-            echo "No change needed for: $line"
-        fi
-    done
-}
-
-# Function to install and configure Xdebug for a specific PHP version
 install_xdebug() {
     local version=$1
-    local version_no_dot=${version//./}
-    local version_underscore=${version//./_}
-    local port="96${version_no_dot}"
+    local v_under=${version//./_}
+    local v_no=${version//./}
+    local port="96${v_no}"
+    local profile="/etc/php/${version}xdbg"
+    local unit="/lib/systemd/system/php${version}xdbg-fpm.service"
 
-    echo "## Install Xdebug for PHP $version"
-    apt-get -qq install php${version}-xdebug
+    if [ ! -d "$profile" ]; then
+        say "Install Xdebug profile for PHP $version"
+        if ! apt-get -qq install -y "php${version}-xdebug"; then
+            warn "php${version}-xdebug is not available; skipping PHP $version"
+            return 0
+        fi
+        if [ ! -d "/etc/php/${version}" ]; then
+            warn "/etc/php/${version} missing; skipping"
+            return 0
+        fi
+        cp -a "/etc/php/${version}" "$profile"
+        "$HERE/link_rename.sh" "$profile" "/etc/php/${version}/" "/etc/php/${version}xdbg/" >/dev/null || true
 
-    echo "## Make Xdebug profile for PHP $version"
-    mv /etc/php/${version} /etc/php/${version}xdbg
-    link_rename /etc/php/${version}xdbg /etc/php/${version}/ /etc/php/${version}xdbg/
-    cp -r /etc/php.pre-xdebug/${version} /etc/php/${version}
+        # keep stock PHP free of Xdebug: the module only loads in the xdbg profile
+        rm -f "/etc/php/${version}/fpm/conf.d/"*xdebug*.ini "/etc/php/${version}/cli/conf.d/"*xdebug*.ini
 
-    ## Clean pool.d folder of existing configurations
-    rm -rf /etc/php/${version}xdbg/fpm/pool.d/*
-
-    ## Write a dummy pool configuration file
-    echo "## Write dummy.conf for PHP $version"
-    cat <<EOF > /etc/php/${version}xdbg/fpm/pool.d/dummy.conf
+        rm -rf "$profile/fpm/pool.d/"*
+        cat > "$profile/fpm/pool.d/dummy.conf" <<EOF
 ; origin-src: deb/php-fpm/dummy.conf
 
 [www]
@@ -79,9 +62,7 @@ pm.max_requests = 4000
 pm.process_idle_timeout = 10s
 EOF
 
-    ## Write php-fpm.conf configuration file
-    echo "## Write php-fpm.conf for PHP $version"
-    cat <<EOF > /etc/php/${version}xdbg/fpm/php-fpm.conf
+        cat > "$profile/fpm/php-fpm.conf" <<EOF
 [global]
 pid = /run/php/php${version}xdbg-fpm.pid
 error_log = /var/log/php${version}xdbg-fpm.log
@@ -93,209 +74,17 @@ events.mechanism = epoll
 include=/etc/php/${version}xdbg/fpm/pool.d/*.conf
 EOF
 
-    ## Write xdebug.ini file
-    echo "## Write xdebug.ini"
-    cat <<EOF > /etc/php/${version}xdbg/mods-available/xdebug.ini
+        cat > "$profile/mods-available/xdebug.ini" <<EOF
 zend_extension=xdebug.so
 xdebug.start_with_request=yes
 xdebug.mode=debug
 xdebug.client_host=localhost
 EOF
-
-    ## Write php service file
-    echo "## Write the php service file"
-    cat <<EOF > /lib/systemd/system/php${version}xdbg-fpm.service
-[Unit]
-Description=The PHP ${version} Xdebug FastCGI Process Manager
-Documentation=man:php-fpm${version}(8)
-After=network.target
-
-[Service]
-Type=notify
-Environment=PHPRC=/etc/php/${version}xdbg/fpm
-Environment=PHP_INI_SCAN_DIR=/etc/php/${version}xdbg/fpm/conf.d
-ExecStart=/usr/sbin/php-fpm${version} --nodaemonize --fpm-config /etc/php/${version}xdbg/fpm/php-fpm.conf
-ExecStartPost=-/usr/lib/php/php-fpm-socket-helper install /run/php/php-fpm.sock /etc/php/${version}xdbg/fpm/pool.d/www.conf ${version_no_dot}
-ExecStopPost=-/usr/lib/php/php-fpm-socket-helper remove /run/php/php-fpm.sock /etc/php/${version}xdbg/fpm/pool.d/www.conf ${version_no_dot}
-ExecReload=/bin/kill -USR2 $MAINPID
-
-[Install]
-WantedBy=multi-user.target
-
-EOF
-
-## Write init.d file
-    echo "## Write the init.d file"
-    cat <<EOF > /etc/init.d/php${version}xdbg-fpm
-#!/bin/sh
-### BEGIN INIT INFO
-# Provides:          php${version}xdbg-fpm
-# Required-Start:    \$remote_fs \$network
-# Required-Stop:     \$remote_fs \$network
-# Default-Start:     2 3 4 5
-# Default-Stop:      0 1 6
-# Short-Description: starts php${version}xdbg-fpm
-# Description:       Starts The PHP Xdebug FastCGI Process Manager Daemon
-### END INIT INFO
-
-# Author: Stephen J. Carnam <steveorevo@gmail.com>
-
-export PHPRC=/etc/php/${version}xdbg/fpm
-export PHP_INI_SCAN_DIR=/etc/php/${version}xdbg/fpm/conf.d
-PATH=/sbin:/usr/sbin:/bin:/usr/bin
-DESC="PHP ${version} Xdebug FastCGI Process Manager"
-NAME=php-fpm${version}
-CONFFILE=/etc/php/${version}xdbg/fpm/php-fpm.conf
-DAEMON=/usr/sbin/\$NAME
-DAEMON_ARGS="--daemonize --fpm-config \$CONFFILE"
-CONF_PIDFILE=\$(sed -n 's/^pid[ =]*//p' \$CONFFILE)
-PIDFILE=\${CONF_PIDFILE:-/run/php/php${version}xdbg-fpm.pid}
-TIMEOUT=30
-SCRIPTNAME=/etc/init.d/\$NAME
-
-# Exit if the package is not installed
-[ -x "\$DAEMON" ] || exit 0
-
-# Read configuration variable file if it is present
-[ -r /etc/default/\$NAME ] && . /etc/default/\$NAME
-
-# Load the VERBOSE setting and other rcS variables
-. /lib/init/vars.sh
-
-# Define LSB log_* functions.
-# Depend on lsb-base (>= 3.0-6) to ensure that this file is present.
-. /lib/lsb/init-functions
-
-#
-# Function that starts the daemon/service
-#
-do_start()
-{
-    # Return
-    #   0 if daemon has been started
-    #   1 if daemon was already running
-    #   2 if daemon could not be started
-    start-stop-daemon --start --quiet --pidfile \$PIDFILE --exec \$DAEMON --test > /dev/null \
-        || return 1
-    start-stop-daemon --start --quiet --pidfile \$PIDFILE --exec \$DAEMON -- \
-        \$DAEMON_ARGS 2>/dev/null \
-        || return 2
-    # Add code here, if necessary, that waits for the process to be ready
-    # to handle requests from services started subsequently which depend
-    # on this one.  As a last resort, sleep for some time.
-}
-
-#
-# Function that stops the daemon/service
-#
-do_stop()
-{
-    # Return
-    #   0 if daemon has been stopped
-    #   1 if daemon was already stopped
-    #   2 if daemon could not be stopped
-    #   other if a failure occurred
-    start-stop-daemon --stop --quiet --retry=QUIT/\$TIMEOUT/TERM/5/KILL/5 --pidfile \$PIDFILE --name \$NAME
-    RETVAL="\$?"
-    [ "\$RETVAL" = 2 ] && return 2
-    # Wait for children to finish too if this is a daemon that forks
-    # and if the daemon is only ever run from this initscript.
-    # If the above conditions are not satisfied then add some other code
-    # that waits for the process to drop all resources that could be
-    # needed by services started subsequently.  A last resort is to
-    # sleep for some time.
-    start-stop-daemon --stop --quiet --oknodo --retry=0/30/TERM/5/KILL/5 --exec \$DAEMON
-    [ "\$?" = 2 ] && return 2
-    # Many daemons don't delete their pidfiles when they exit.
-    rm -f \$PIDFILE
-    return "\$RETVAL"
-}
-
-#
-# Function that sends a SIGHUP to the daemon/service
-#
-do_reload() {
-    #
-    # If the daemon can reload its configuration without
-    # restarting (for example, when it is sent a SIGHUP),
-    # then implement that here.
-    #
-    start-stop-daemon --stop --signal USR2 --quiet --pidfile \$PIDFILE --name \$NAME
-    return 0
-}
-
-case "\$1" in
-    start)
-    [ "\$VERBOSE" != no ] && log_daemon_msg "Starting \$DESC" "\$NAME"
-    systemd-tmpfiles --remove --create /usr/lib/tmpfiles.d/php${version}xdbg-fpm.conf
-    case "\$?" in
-        0)
-        do_start
-        case "\$?" in
-            0|1) [ "\$VERBOSE" != no ] && log_end_msg 0 ;;
-            2) [ "\$VERBOSE" != no ] && log_end_msg 1 ;;
-        esac
-        ;;
-        1) [ "\$VERBOSE" != no ] && log_end_msg 1 ;;
-    esac
-    ;;
-    stop)
-    [ "\$VERBOSE" != no ] && log_daemon_msg "Stopping \$DESC" "\$NAME"
-    do_stop
-    case "\$?" in
-        0|1) [ "\$VERBOSE" != no ] && log_end_msg 0 ;;
-        2) [ "\$VERBOSE" != no ] && log_end_msg 1 ;;
-    esac
-    ;;
-    status)
-        status_of_proc "\$DAEMON" "\$NAME" && exit 0 || exit \$?
-        ;;
-    reload|force-reload)
-    log_daemon_msg "Reloading \$DESC" "\$NAME"
-    do_reload
-    log_end_msg \$?
-    ;;
-    reopen-logs)
-    log_daemon_msg "Reopening \$DESC logs" \$NAME
-    if start-stop-daemon --stop --signal USR1 --oknodo --quiet \
-        --pidfile \$PIDFILE --exec \$DAEMON
-    then
-        log_end_msg 0
-    else
-        log_end_msg 1
     fi
-    ;;
-    restart)
-    log_daemon_msg "Restarting \$DESC" "\$NAME"
-    do_stop
-    case "\$?" in
-      0|1)
-        do_start
-        case "\$?" in
-            0) log_end_msg 0 ;;
-            1) log_end_msg 1 ;; # Old process is still running
-            *) log_end_msg 1 ;; # Failed to start
-        esac
-        ;;
-      *)
-        # Failed to stop
-        log_end_msg 1
-        ;;
-    esac
-    ;;
-    *)
-    echo "Usage: \$SCRIPTNAME {start|stop|status|restart|reload|force-reload}" >&2
-    exit 1
-    ;;
-esac
 
-:
-EOF
-chmod +x /etc/init.d/php${version}xdbg-fpm
-
-    ## Write PHP template file
-    echo "## Write the template file"
-    cat <<EOF > /usr/local/hestia/data/templates/web/php-fpm/PHP-${version_underscore}xdbg.tpl
+    if [ ! -f "$unit" ] || ! grep -q "/etc/php/${version}xdbg/fpm" "$unit"; then
+        say "Write systemd unit for PHP $version xdbg"
+        cat > "$unit" <<EOF
 [Unit]
 Description=The PHP ${version} Xdebug FastCGI Process Manager
 Documentation=man:php-fpm${version}(8)
@@ -306,116 +95,98 @@ Type=notify
 Environment=PHPRC=/etc/php/${version}xdbg/fpm
 Environment=PHP_INI_SCAN_DIR=/etc/php/${version}xdbg/fpm/conf.d
 ExecStart=/usr/sbin/php-fpm${version} --nodaemonize --fpm-config /etc/php/${version}xdbg/fpm/php-fpm.conf
-ExecStartPost=-/usr/lib/php/php-fpm-socket-helper install /run/php/php-fpm.sock /etc/php/${version}xdbg/fpm/pool.d/www.conf ${version_no_dot}
-ExecStopPost=-/usr/lib/php/php-fpm-socket-helper remove /run/php/php-fpm.sock /etc/php/${version}xdbg/fpm/pool.d/www.conf ${version_no_dot}
+ExecStartPost=-/usr/lib/php/php-fpm-socket-helper install /run/php/php-fpm.sock /etc/php/${version}xdbg/fpm/pool.d/www.conf ${v_no}
+ExecStopPost=-/usr/lib/php/php-fpm-socket-helper remove /run/php/php-fpm.sock /etc/php/${version}xdbg/fpm/pool.d/www.conf ${v_no}
 ExecReload=/bin/kill -USR2 \$MAINPID
 
 [Install]
 WantedBy=multi-user.target
-
 EOF
+    fi
 
-    ## Enable and start the systemd service
-    echo "## Enable and start the systemd service for PHP ${version}"
-    systemctl enable php${version}xdbg-fpm
-    systemctl start php${version}xdbg-fpm
+    local tpl="/usr/local/hestia/data/templates/web/php-fpm/PHP-${v_under}xdbg.tpl"
+    if [ ! -f "$tpl" ]; then
+        say "Write Hestia template PHP-${v_under}xdbg.tpl"
+        cp "$unit" "$tpl"
+    fi
 
-    ## Register and start the init.d service
-    echo "## Register and start the init.d service for PHP ${version}"
-    update-rc.d php${version}xdbg-fpm defaults
-    service php${version}xdbg-fpm start
-
+    systemctl daemon-reload || true
+    systemctl enable "php${version}xdbg-fpm" >/dev/null 2>&1 || true
+    systemctl restart "php${version}xdbg-fpm" || warn "could not start php${version}xdbg-fpm"
 }
 
-# Invoke the function for each PHP version
-install_xdebug 7.4
-install_xdebug 8.0
-install_xdebug 8.1
-install_xdebug 8.2
-install_xdebug 8.3
+for v in $PHP_VERSIONS; do
+    case "$v" in
+        [0-9]*.[0-9]*) install_xdebug "$v" ;;
+    esac
+done
 
-############################################
-# Install Open VSCode Server
-############################################
+# legacy leftovers from the 1.x plugin
+rm -rf /etc/php.pre-xdebug
+rm -f /etc/init.d/php*xdbg-fpm
 
-## Exit if /etc/php.pre-xdebug exists
-if [ -d "/opt/vscode" ]; then
-    echo "## VSCode is already installed"
-    exit 0
-fi
-
-## Dynamically get the latest version of Open VSCode Server
-get_latest_version() {
-    curl --silent "https://api.github.com/repos/gitpod-io/openvscode-server/releases/latest" | jq -r .tag_name
-}
-
-cd /tmp || exit
-architecture=""
-
-# Detect x86_64 or aarch64 system
+# ---------------------------------------------------------------------------
+# code-server (coder/code-server, latest release)
+# ---------------------------------------------------------------------------
 case $(uname -m) in
-    i386)   architecture="linux-x64" ;;
-    i686)   architecture="linux-x64" ;;
-    x86_64) architecture="linux-x64" ;;
-    arm*)    dpkg --print-architecture | grep -q "arm64" && architecture="linux-arm64" || architecture="linux-arm" ;;
-    aarch64) architecture="linux-arm64" ;;
+    x86_64|amd64)  cs_arch=amd64 ;;
+    aarch64|arm64) cs_arch=arm64 ;;
+    armv7l|armv7)  cs_arch=armv7l ;;
+    *)             cs_arch=amd64 ;;
 esac
-OPENVSCODE_SERVER_VERSION=$(get_latest_version)
-OPENVSCODE_ARCH=$architecture
-wget https://github.com/gitpod-io/openvscode-server/releases/download/${OPENVSCODE_SERVER_VERSION}/${OPENVSCODE_SERVER_VERSION}-${OPENVSCODE_ARCH}.tar.gz
-tar -xzf ${OPENVSCODE_SERVER_VERSION}-${OPENVSCODE_ARCH}.tar.gz
-mv ${OPENVSCODE_SERVER_VERSION}-${OPENVSCODE_ARCH} /opt/vscode
-rm ${OPENVSCODE_SERVER_VERSION}-${OPENVSCODE_ARCH}.tar.gz
 
-# Write the vscode.config.js file
-cat <<EOF > /opt/vscode/vscode.config.js
-/**
- * Control Open VSCode Server via PM2
- */
-module.exports = {
-    apps: (function() {
+LATEST=$(curl -fsSL --max-time 30 https://api.github.com/repos/coder/code-server/releases/latest 2>/dev/null \
+    | grep -m1 '"tag_name"' | cut -d'"' -f4 || true)
 
-        // Get active user, hostname, and port
-        const {execSync} = require('child_process');
-        const fs = require('fs');
-        let user = execSync('/bin/bash -c "whoami"').toString().trim();
-        let hostname = execSync('/bin/bash -c "hostname -f"').toString().trim();
-        hostname = hostname.split('.').slice(-2).join('.');
-        let port = 0;
-        let pfile = '/usr/local/hestia/data/hcpp/ports/' + user + '/vscode-' + user + '.' + hostname + '.ports';
-        let ports = fs.readFileSync(pfile, {encoding:'utf8', flag:'r'});
-        ports = ports.split(/\\r?\\n/);
-        for( let i = 0; i < ports.length; i++) {
-            if (ports[i].indexOf('vscode_port') > -1) {
-                port = ports[i];
-                break;
-            }
-        }
-        port = parseInt(port.trim().split(' ').pop());
-        
-        // Create PM2 compatible app details
-        let details = {};
-        details.name = "vscode-" + user + '.' + hostname;
-        details.interpreter = "/opt/vscode/node";
-        details.script = "/opt/vscode/out/server-main.js";
-        details.args = "--port " + port;
-
-        // Implement restart policy
-        details.watch = ["/home/" + user + "/.openvscode-server/data/token"];
-        details.ignore_watch = [];
-        details.watch_delay = 5000;
-        details.restart_delay = 5000;
-        return [details];
-    })()
-}
-EOF
-
-############################################
-# Install Certbot if no dev-pw plugin
-############################################
-if [ ! -d "/usr/local/hestia/plugins/dev-pw" ]; then
-    apt-get install -qq certbot
+if [ -n "$LATEST" ] && [ "$(cat "$CS_DIR/.version" 2>/dev/null || true)" != "$LATEST" ]; then
+    cs_ver="${LATEST#v}"
+    cs_url="https://github.com/coder/code-server/releases/download/${LATEST}/code-server-${cs_ver}-linux-${cs_arch}.tar.gz"
+    say "Download code-server $LATEST ($cs_arch)"
+    if curl -fsSL --max-time 1800 -o /tmp/code-server.tgz "$cs_url"; then
+        rm -rf /tmp/cs-extract && mkdir -p /tmp/cs-extract
+        if tar -xzf /tmp/code-server.tgz -C /tmp/cs-extract; then
+            cs_new=$(ls -d /tmp/cs-extract/code-server-*-linux-* 2>/dev/null | head -1)
+            if [ -n "$cs_new" ] && [ -f "$cs_new/out/node/entry.js" ] && [ -f "$cs_new/lib/node" ]; then
+                rm -rf "$CS_DIR.old"
+                [ -d "$CS_DIR" ] && mv "$CS_DIR" "$CS_DIR.old"
+                mv "$cs_new" "$CS_DIR"
+                echo "$LATEST" > "$CS_DIR/.version"
+                chown -R root:root "$CS_DIR"
+                chmod -R go-w "$CS_DIR"
+                rm -rf "$CS_DIR.old"
+                say "code-server $LATEST installed"
+                for u in $(ls /home 2>/dev/null); do
+                    [ -d "/home/$u/.local/share/code-server" ] || continue
+                    chown -R "$u:$u" "/home/$u/.local/share/code-server" 2>/dev/null || true
+                done
+            else
+                warn "downloaded code-server archive has an unexpected layout"
+            fi
+        else
+            warn "could not extract code-server archive"
+        fi
+        rm -f /tmp/code-server.tgz /tmp/cs-extract -r
+    else
+        warn "could not download code-server from $cs_url"
+    fi
+elif [ -n "$LATEST" ]; then
+    say "code-server $LATEST already installed"
+else
+    warn "could not query the latest code-server release"
 fi
 
-# Notify installation has finished
-/usr/local/hestia/bin/v-add-user-notification admin "VSCode" "<span style=\"color:#0092FF;\"><i class=\"fas fa-file-code\"></i></span> VSCode plugin has finished installing."
+# legacy OpenVSCode install from 1.x
+rm -rf /opt/vscode
+
+# ---------------------------------------------------------------------------
+# Provision existing bash users (domains, SSL, nginx gate, code-server files)
+# ---------------------------------------------------------------------------
+mkdir -p /run/vscode && chmod 755 /run/vscode
+if [ -x "$HESTIA_BIN/v-invoke-plugin" ]; then
+    "$HESTIA_BIN/v-invoke-plugin" vscode_provision_all json >/dev/null 2>&1 || warn "provisioning existing users reported an error"
+fi
+
+ADMIN_USER=$(php -r '$u=json_decode(shell_exec("/usr/local/hestia/bin/v-list-users json"),true);if(is_array($u)){foreach($u as $n=>$v){if(($v["ROLE"]??"")==="admin"){echo $n;break;}}}' 2>/dev/null || true)
+[ -z "$ADMIN_USER" ] && ADMIN_USER=admin
+"$HESTIA_BIN/v-add-user-notification" "$ADMIN_USER" "VSCode" \
+    "<span style=\"color:#0092FF;\"><i class=\"fas fa-file-code\"></i></span> VSCode plugin has finished installing." 2>/dev/null || true

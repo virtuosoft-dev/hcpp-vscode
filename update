@@ -1,0 +1,7 @@
+#!/bin/bash
+# hcpp-vscode update hook: pluginable runs `./update <old> <new>` after pulling
+# a new version. Re-run the (idempotent) install so xdebug, code-server and the
+# provisioning reach existing installs.
+set -eo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+exec "$HERE/install" "$@"

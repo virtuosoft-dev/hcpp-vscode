@@ -2,8 +2,8 @@
 /**
  * Plugin Name: VSCode
  * Plugin URI: https://github.com/virtuosoft-dev/hcpp-vscode
- * Description: VSCode is a plugin for HestiaCP instance that installs a multitenant VSCode server.
- * Version: 1.0.0
+ * Description: Browser VSCode (code-server) IDE for each HestiaCP user's websites.
+ * Version: 2.0.0
  * Author: Stephen J. Carnam
  */
 
@@ -13,3 +13,4 @@ require_once( dirname(__FILE__) . '/vscode.php' );
 
 $hcpp->register_install_script( dirname(__FILE__) . '/install' );
 $hcpp->register_uninstall_script( dirname(__FILE__) . '/uninstall' );
+$hcpp->register_plugin( VSCode::class );
