@@ -668,14 +668,15 @@ if ( ! class_exists( 'VSCode' ) ) {
                     $state['last_le_attempt'] = time();
                     $this->save_state( $user, $state );
                     shell_exec( 'bin_actions=1 timeout 120 /usr/local/hestia/bin/v-add-letsencrypt-domain ' . escapeshellarg( $user ) . ' ' . escapeshellarg( $domain ) . ' 2>&1' );
-                    if ( is_file( $ssl_conf ) ) {
+                    $pem = "/home/$user/conf/web/$domain/ssl/$domain.pem";
+                    if ( is_file( $ssl_conf ) && is_file( $pem ) && ! $this->is_selfsigned( $pem ) ) {
                         $state['cert_source'] = 'letsencrypt';
                         $this->save_state( $user, $state );
                         $this->fix_ownership( $user, $domain );
                         return true;
                     }
                 }
-                $this->selfsigned( $user, $domain );
+                if ( ! is_file( $ssl_conf ) ) $this->selfsigned( $user, $domain );
                 $state['cert_source'] = 'selfsigned';
                 $this->save_state( $user, $state );
                 if ( ! is_file( $ssl_conf ) ) {
