@@ -1,11 +1,13 @@
 <?php
 /**
- * Launcher page (?p=vscode_launch&domain=example.com).
+ * Launcher page (?p=vscode_launch&token=<csrf>&domain=<site>).
  *
  * Pluginable includes the panel's main.php first, so the Hestia session is
- * already validated here. Ask the root side for a short-lived token bound to
- * this session, then redirect the browser to the per-user IDE host; the IDE's
- * nginx gate swaps the token for an HttpOnly cookie scoped to that host.
+ * already validated here. The root side provisions the user, creates a token
+ * file bound to this Hestia session, starts code-server if needed, and answers
+ * with the IDE URL and the gate cookie to set. The page is on the same host as
+ * the IDE (the panel's own web domain), so it can set the cookie itself and
+ * redirect straight into /vscode/<user>/.
  */
 
 if ( ! defined( 'HESTIA_CMD' ) && ! isset( $hcpp ) ) {
@@ -18,31 +20,35 @@ $user = isset( $_SESSION['look'] ) && $_SESSION['look'] !== '' ? (string) $_SESS
 $user = preg_replace( '/[^a-zA-Z0-9._-]/', '', $user );
 $domain = isset( $_GET['domain'] ) ? (string) $_GET['domain'] : '';
 $domain = preg_replace( '/[^a-zA-Z0-9.-]/', '', $domain );
+$host = isset( $_SERVER['HTTP_HOST'] ) ? preg_replace( '/:\d+$/', '', (string) $_SERVER['HTTP_HOST'] ) : '';
+$host = preg_replace( '/[^a-zA-Z0-9.-]/', '', $host );
 $sid = session_id();
 
-$url = '';
-$error = 'Unable to open the VSCode IDE.';
+$res = null;
 if ( $user !== '' && $sid !== '' ) {
-    $raw = $hcpp->run( "v-invoke-plugin vscode_launch $user $sid $domain" );
-    // The root side may be echoed before/after other output (pluginable append); find our JSON object
+    $raw = $hcpp->run( "v-invoke-plugin vscode_launch $user $sid $domain $host" );
     if ( preg_match( '/\{"ok":.*?\}(?=\s*$|\s*<!--)/s', (string) $raw, $m ) ) $raw = $m[0];
-    $res = json_decode( trim( (string) $raw ), true );
-    if ( is_array( $res ) && ! empty( $res['ok'] ) && ! empty( $res['url'] ) ) {
-        $url = (string) $res['url'];
-    } elseif ( is_array( $res ) && ! empty( $res['error'] ) ) {
-        $error = (string) $res['error'];
-    }
+    $decoded = json_decode( trim( (string) $raw ), true );
+    if ( is_array( $decoded ) ) $res = $decoded;
 }
 
-if ( $url !== '' ) {
+if ( is_array( $res ) && ! empty( $res['ok'] ) && ! empty( $res['url'] ) ) {
     if ( ! headers_sent() ) {
-        header( 'Location: ' . $url, true, 302 );
+        setcookie( $res['cookie_name'], $res['cookie_value'], [
+            'expires' => 0,
+            'path' => $res['cookie_path'],
+            'secure' => true,
+            'httponly' => true,
+            'samesite' => 'Lax',
+        ] );
+        header( 'Location: ' . $res['url'], true, 302 );
         exit;
     }
-    echo '<meta http-equiv="refresh" content="0;url=' . htmlspecialchars( $url, ENT_QUOTES, 'UTF-8' ) . '">';
-    echo '<p><a href="' . htmlspecialchars( $url, ENT_QUOTES, 'UTF-8' ) . '">Open the VSCode IDE</a></p>';
+    echo '<p><a href="' . htmlspecialchars( $res['url'], ENT_QUOTES, 'UTF-8' ) . '">Open the VSCode IDE</a></p>';
     exit;
 }
+
+$error = is_array( $res ) && ! empty( $res['error'] ) ? (string) $res['error'] : 'Unable to open the VSCode IDE.';
 
 echo '<div class="webpage-content u-mb20">'
     . '<div class="row"><div class="col-md-8">'

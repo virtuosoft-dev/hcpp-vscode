@@ -1,29 +1,32 @@
 #!/bin/bash
-# hcpp-vscode uninstall: stop the IDE apps, remove the IDE domains and every
-# artifact this plugin added (code-server, xdbg PHP profiles, nginx includes).
+# hcpp-vscode uninstall: stop the IDE apps, remove the panel include files and
+# every artifact this plugin added (code-server, xdbg PHP profiles, state).
 set -eo pipefail
 HESTIA_BIN=/usr/local/hestia/bin
 CS_DIR=/opt/code-server
-BASE=$(hostname -d 2>/dev/null || true)
 
 say()  { echo "## $*"; }
 warn() { echo "## WARNING: $*" >&2; }
 
 # ---------------------------------------------------------------------------
-# Per-user cleanup: PM2 app, nginx includes, IDE domain, run dir, tmpfiles
+# Panel include files (nginx.conf_vscode / nginx.ssl.conf_vscode in any Hestia
+# web domain's conf folder, including the panel's own domain)
+# ---------------------------------------------------------------------------
+say "Remove nginx include files"
+find /home -maxdepth 5 -path '*/conf/web/*/nginx.conf_vscode' -delete 2>/dev/null || true
+find /home -maxdepth 5 -path '*/conf/web/*/nginx.ssl.conf_vscode' -delete 2>/dev/null || true
+
+# ---------------------------------------------------------------------------
+# Per-user cleanup: PM2 app, IDE files, legacy IDE domain, run dir, tmpfiles
 # ---------------------------------------------------------------------------
 USERS=$(ls /home 2>/dev/null || true)
 for u in $USERS; do
     [ "$u" = "admin" ] && continue
     [ -d "/home/$u" ] || continue
-    domain="vscode-$u.$BASE"
-    say "Remove VSCode for $u ($domain)"
-    # PM2 app runs under the user's nvm/pm2; delete it as that user
-    runuser -s /bin/bash -l "$u" -c "cd /home/$u && pm2 delete 'vscode | $domain' >/dev/null 2>&1; pm2 save --force >/dev/null 2>&1" >/dev/null 2>&1 || true
-    rm -f "/home/$u/conf/web/$domain/nginx.conf_vscode" "/home/$u/conf/web/$domain/nginx.ssl.conf_vscode"
-    if [ -n "$BASE" ] && [ -d "/home/$u/conf/web/$domain" ]; then
-        bin_actions=1 "$HESTIA_BIN/v-delete-web-domain" "$u" "$domain" yes >/dev/null 2>&1 || warn "could not delete $domain for $u"
-    fi
+    say "Remove VSCode for $u"
+    # the IDE app runs under the user's nvm/pm2; delete it as that user
+    runuser -s /bin/bash -l "$u" -c "cd /home/$u && pm2 delete 'vscode | $u' >/dev/null 2>&1; pm2 save --force >/dev/null 2>&1" >/dev/null 2>&1 || true
+    rm -rf "/home/$u/web/vscode-ide"
     rm -rf "/run/vscode/$u"
     rm -f "/usr/lib/tmpfiles.d/hcpp-vscode-$u.conf"
     rm -f "/usr/local/hestia/data/hcpp/vscode/$u.json"
@@ -34,7 +37,6 @@ rm -rf /usr/local/hestia/data/hcpp/vscode
 rm -rf "$CS_DIR" "$CS_DIR.old" /opt/vscode
 for u in /home/*; do
     [ -d "$u/.local/share/code-server" ] || continue
-    owner=$(stat -c '%U' "$u")
     rm -rf "$u/.local/share/code-server" 2>/dev/null || true
 done
 

@@ -2,11 +2,13 @@
 /**
  * VSCode - a browser IDE (code-server) for each HestiaCP user's websites.
  *
- * Pluginable 2.x plugin. Each Hestia user with bash shell access gets a hidden
- * Hestia web domain vscode-<user>.<base> whose nginx config gates on a cookie
- * backed by root-owned token files in /run/vscode/<user>, and a per-user PM2
- * app (so it appears in the NodeJS Apps list) running code-server with
- * authentication disabled behind the gate.
+ * Pluginable 2.x plugin. The IDE is served under the Hestia panel's own web
+ * domain (e.g. https://cp200.dev.cc/vscode/<user>/) so it rides on that
+ * domain's certificate and needs no DNS entries or per-user web domains.
+ * nginx locations written into that domain's include file gate every request
+ * on a cookie backed by root-owned token files in /run/vscode/<user>, and
+ * proxy the IDE to a per-user unix socket served by code-server (a PM2 app
+ * running as the user, so it shows in the NodeJS Apps list).
  *
  * @license GPL-3.0
  * @link https://github.com/virtuosoft-dev/hcpp-vscode
@@ -15,15 +17,13 @@
 if ( ! class_exists( 'VSCode' ) ) {
     class VSCode {
 
-        const RUN_DIR     = '/run/vscode';
-        const STATE_DIR   = '/usr/local/hestia/data/hcpp/vscode';
-        const CS_DIR      = '/opt/code-server';
-        const SOCK        = 'ide.sock';
-        const TMPFILES    = '/usr/lib/tmpfiles.d';
-        const WS_CERTS    = '/usr/local/hestia/data/webscale/certs';
-        const WS_CERTS_OLD = '/usr/local/hestia/data/hcpp/webscale/certs';
-        const IDLE        = 900;   // seconds without a browser connection before code-server exits
-        const LE_RETRY    = 3600;  // seconds between Let's Encrypt attempts while falling back
+        const RUN_DIR   = '/run/vscode';
+        const STATE_DIR = '/usr/local/hestia/data/hcpp/vscode';
+        const CS_DIR    = '/opt/code-server';
+        const SOCK      = 'ide.sock';
+        const TMPFILES  = '/usr/lib/tmpfiles.d';
+        const IDE_PATH  = '/vscode/';
+        const IDLE      = 900;   // seconds without a browser connection before code-server exits
 
         public function __construct() {
             global $hcpp;
@@ -66,7 +66,23 @@ if ( ! class_exists( 'VSCode' ) ) {
             return bin2hex( random_bytes( 32 ) );
         }
 
-        public static function vscode_domain( $user, $base ) {
+        public static function ide_path( $user ) {
+            return self::IDE_PATH . $user . '/';
+        }
+
+        public static function cookie_name( $user ) {
+            return 'vscode_auth_' . $user;
+        }
+
+        public static function app_name( $user ) {
+            return 'vscode | ' . $user;
+        }
+
+        public static function app_dir( $user ) {
+            return "/home/$user/web/vscode-ide";
+        }
+
+        public static function legacy_domain( $user, $base ) {
             return 'vscode-' . $user . '.' . strtolower( trim( $base ) );
         }
 
@@ -75,55 +91,41 @@ if ( ! class_exists( 'VSCode' ) ) {
                 && preg_match( '#^/home/' . preg_quote( $user, '#' ) . '/web/[A-Za-z0-9._-]+$#', $folder ) === 1;
         }
 
-        public static function launcher_url( $user, $base, $token, $folder = '' ) {
-            $url = 'https://' . self::vscode_domain( $user, $base ) . '/__login?t=' . $token;
+        public static function launcher_url( $panel, $user, $folder = '' ) {
+            $url = 'https://' . $panel . self::ide_path( $user );
             if ( $folder !== '' && self::valid_folder( $user, $folder ) ) {
-                $url .= '&folder=' . rawurlencode( $folder );
+                $url .= '?folder=' . rawurlencode( $folder );
             }
             return $url;
         }
 
-        public static function app_name( $user, $base ) {
-            return 'vscode | ' . self::vscode_domain( $user, $base );
-        }
-
         /**
-         * Nginx include placed inside the vscode domain's server block (both the
-         * plain and the ssl one): gates every request on the vscode_auth cookie,
-         * whose value must name a token file in /run/vscode/<user>, and proxies
-         * the IDE to code-server's unix socket.
+         * nginx locations for one user, placed inside the panel domain's server
+         * block through its nginx.conf_vscode / nginx.ssl.conf_vscode include.
+         * The proxy strips the /vscode/<user>/ prefix (trailing slash on the
+         * proxy_pass URI) so code-server sees "/" and its relative URLs work.
          */
         public static function include_conf( $user ) {
             $dir = self::RUN_DIR . '/' . $user;
-            $ul  = self::valid_user( $user ) ? $user : '';
-            $c  = "# begin hcpp-vscode - generated; do not edit\n";
-            $c .= "auth_request /_vscode_auth;\n";
-            $c .= "error_page 403 = @vscode_denied;\n\n";
-            $c .= "location = /_vscode_auth {\n";
+            $path = self::IDE_PATH . $user;
+            $cookie = self::cookie_name( $user );
+            $c  = "# hcpp-vscode: $user\n";
+            $c .= "location = $path/__auth {\n";
             $c .= "    internal;\n";
-            $c .= "    open_file_cache off;\n";
             $c .= "    auth_request off;\n";
+            $c .= "    open_file_cache off;\n";
             $c .= "    set \$vscode_tok \"\";\n";
-            $c .= "    if (\$cookie_vscode_auth ~ \"^[a-f0-9]{64}\$\") { set \$vscode_tok \$cookie_vscode_auth; }\n";
+            $c .= "    if (\$cookie_$cookie ~ \"^[a-f0-9]{64}\$\") { set \$vscode_tok \$cookie_$cookie; }\n";
             $c .= "    if (\$vscode_tok = \"\") { return 403; }\n";
             $c .= "    if (-f $dir/\$vscode_tok) { return 200; }\n";
             $c .= "    return 403;\n";
-            $c .= "}\n\n";
-            $c .= "location = /__login {\n";
-            $c .= "    auth_request off;\n";
-            $c .= "    open_file_cache off;\n";
-            $c .= "    set \$vscode_tok \"\";\n";
-            $c .= "    if (\$arg_t ~ \"^[a-f0-9]{64}\$\") { set \$vscode_tok \$arg_t; }\n";
-            $c .= "    if (\$vscode_tok = \"\") { return 403; }\n";
-            $c .= "    if (!-f $dir/\$vscode_tok) { return 403; }\n";
-            $c .= "    add_header Set-Cookie \"vscode_auth=\$vscode_tok; Path=/; Secure; HttpOnly; SameSite=Lax\" always;\n";
-            $c .= "    if (\$arg_folder ~ \"^/home/$ul/web/[A-Za-z0-9._-]+\$\") { return 302 \"/?folder=\$arg_folder\"; }\n";
-            $c .= "    return 302 /;\n";
-            $c .= "}\n\n";
-            $c .= "location @vscode_denied {\n";
-            $c .= "    return 403 \"<!doctype html><title>VSCode</title><p>Open the IDE from the HestiaCP Websites list.</p>\";\n";
-            $c .= "}\n\n";
-            $c .= "location / {\n";
+            $c .= "}\n";
+            $c .= "location = $path {\n";
+            $c .= "    return 301 $path/;\n";
+            $c .= "}\n";
+            $c .= "location ^~ $path/ {\n";
+            $c .= "    auth_request $path/__auth;\n";
+            $c .= "    error_page 403 = @vscode_denied;\n";
             $c .= "    proxy_pass http://unix:$dir/" . self::SOCK . ":/;\n";
             $c .= "    proxy_http_version 1.1;\n";
             $c .= "    proxy_set_header Host \$host;\n";
@@ -131,13 +133,19 @@ if ( ! class_exists( 'VSCode' ) ) {
             $c .= "    proxy_set_header Connection \"upgrade\";\n";
             $c .= "    proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;\n";
             $c .= "    proxy_set_header X-Forwarded-Proto \$scheme;\n";
+            $c .= "    proxy_redirect ~^(/.*)\$ $path\$1;\n";
             $c .= "    proxy_buffering off;\n";
             $c .= "    proxy_read_timeout 86400s;\n";
             $c .= "    proxy_send_timeout 86400s;\n";
             $c .= "    client_max_body_size 1024m;\n";
             $c .= "}\n";
-            $c .= "# end hcpp-vscode\n";
             return $c;
+        }
+
+        public static function denied_location() {
+            return "location @vscode_denied {\n"
+                . "    return 403 \"<!doctype html><title>VSCode</title><p>Open the IDE from the HestiaCP Websites list.</p>\";\n"
+                . "}\n";
         }
 
         public static function code_server_yaml( $user ) {
@@ -155,19 +163,18 @@ if ( ! class_exists( 'VSCode' ) ) {
                 . "reconnection-grace-time: 600\n";
         }
 
-        public static function pm2_config_js( $user, $base ) {
-            $domain = self::vscode_domain( $user, $base );
-            $name   = self::app_name( $user, $base );
+        public static function pm2_config_js( $user ) {
+            $app = self::app_dir( $user );
             $js  = "/**\n * Control code-server (the VSCode IDE) via PM2\n */\n";
             $js .= "module.exports = {\n";
             $js .= "    apps: [{\n";
-            $js .= "        name: " . json_encode( $name ) . ",\n";
+            $js .= "        name: " . json_encode( self::app_name( $user ) ) . ",\n";
             $js .= "        script: '" . self::CS_DIR . "/out/node/entry.js',\n";
             $js .= "        interpreter: '" . self::CS_DIR . "/lib/node',\n";
-            $js .= "        cwd: '/home/$user/web/$domain',\n";
-            $js .= "        args: '--config /home/$user/web/$domain/code-server.yaml',\n";
+            $js .= "        cwd: '$app',\n";
+            $js .= "        args: '--config $app/code-server.yaml',\n";
             $js .= "        autorestart: false,\n";
-            $js .= "        env: { NODE_ENV: 'production' }\n";
+            $js .= "        env: { NODE_ENV: 'production', VSCODE_PROXY_URI: '" . self::IDE_PATH . $user . "/proxy/{{port}}' }\n";
             $js .= "    }]\n";
             $js .= "};\n";
             return $js;
@@ -177,9 +184,6 @@ if ( ! class_exists( 'VSCode' ) ) {
             return 'd ' . self::RUN_DIR . "/$user 0750 $user www-data -\n";
         }
 
-        /**
-         * Extract a string field from a PHP session file (session.serialize_handler=php)
-         */
         public static function session_str( $text, $key ) {
             if ( ! is_string( $text ) ) return null;
             $re = '/(?:^|;)' . preg_quote( $key, '/' ) . '\|s:\d+:"((?:[^"\\\\]|\\\\.)*)";/';
@@ -194,9 +198,6 @@ if ( ! class_exists( 'VSCode' ) ) {
             return null;
         }
 
-        /**
-         * Parse the fields of a Hestia PHP session file we care about.
-         */
         public static function parse_session( $text ) {
             $out = [];
             foreach ( [ 'user', 'look', 'token' ] as $k ) {
@@ -214,9 +215,6 @@ if ( ! class_exists( 'VSCode' ) ) {
             return $out;
         }
 
-        /**
-         * Is this session data still a valid Hestia session for $user at $now?
-         */
         public static function session_valid( $data, $user, $now ) {
             if ( ! is_array( $data ) ) return false;
             $su = isset( $data['user'] ) ? (string) $data['user'] : '';
@@ -239,10 +237,6 @@ if ( ! class_exists( 'VSCode' ) ) {
             return '/usr/local/hestia/data/sessions/sess_' . $sid;
         }
 
-        /**
-         * Refresh LAST_ACTIVITY in a Hestia session file (flock + textual replace),
-         * used while a browser connection to the IDE is active.
-         */
         public static function session_refresh( $path, $now ) {
             $fp = @fopen( $path, 'r+' );
             if ( ! $fp ) return false;
@@ -261,54 +255,6 @@ if ( ! class_exists( 'VSCode' ) ) {
             return $ok;
         }
 
-        /**
-         * Shared WebScale wildcard certificate covering *.<base>, or null.
-         * Returns [ zone, cert, key, fingerprint ].
-         */
-        public static function webscale_cert( $base, $certs_dir = null ) {
-            $base = strtolower( trim( (string) $base ) );
-            if ( ! self::valid_domain( $base ) ) return null;
-            // WebScale stores shared wildcards per zone: <data dir>/certs/<zone>/{fullchain,privkey}.pem
-            // (older builds kept them below data/hcpp/webscale)
-            $dirs = $certs_dir === null ? [ self::WS_CERTS, self::WS_CERTS_OLD ] : [ $certs_dir ];
-            $dir = '';
-            foreach ( $dirs as $d ) {
-                if ( is_file( rtrim( $d, '/' ) . '/' . $base . '/fullchain.pem' ) ) { $dir = rtrim( $d, '/' ) . '/' . $base; break; }
-            }
-            if ( $dir === '' ) return null;
-            $cert = $dir . '/fullchain.pem';
-            $key  = $dir . '/privkey.pem';
-            if ( ! is_file( $cert ) || ! is_file( $key ) ) return null;
-            $pem = @file_get_contents( $cert );
-            if ( $pem === false || strpos( $pem, 'BEGIN CERTIFICATE' ) === false ) return null;
-            $info = @openssl_x509_parse( $pem );
-            if ( ! is_array( $info ) ) return null;
-            if ( ( $info['validTo_time_t'] ?? 0 ) <= time() ) return null;
-            $san = $info['extensions']['subjectAltName'] ?? '';
-            if ( stripos( $san, 'DNS:*.' . $base ) === false ) return null;
-            return [
-                'zone' => $base,
-                'cert' => $cert,
-                'key' => $key,
-                'fingerprint' => hash_file( 'sha256', $cert ),
-            ];
-        }
-
-        /**
-         * Repoint the ssl_certificate / ssl_certificate_key lines of a Hestia
-         * nginx.ssl.conf at the given cert and key. Returns [changed, new_text].
-         */
-        public static function repoint_ssl_conf( $text, $cert, $key ) {
-            $out = preg_replace_callback( '/^(\s*)ssl_certificate\s+([^;]+);/m', function ( $m ) use ( $cert ) {
-                return $m[1] . 'ssl_certificate ' . $cert . ';';
-            }, $text );
-            $out = preg_replace_callback( '/^(\s*)ssl_certificate_key\s+([^;]+);/m', function ( $m ) use ( $key ) {
-                return $m[1] . 'ssl_certificate_key ' . $key . ';';
-            }, (string) $out );
-            if ( ! is_string( $out ) ) return [ false, $text ];
-            return [ $out !== $text, $out ];
-        }
-
         // *********************************************************************
         // * Root side (v-invoke-plugin)
         // *********************************************************************
@@ -320,13 +266,11 @@ if ( ! class_exists( 'VSCode' ) ) {
             $reply = [ 'ok' => false, 'error' => 'unknown action' ];
             switch ( $action ) {
                 case 'vscode_launch':
-                    $sid = $args[2] ?? '';
-                    $domain = $args[3] ?? '';
-                    $reply = $this->launch( $user, $sid, $domain );
+                    $reply = $this->launch( $user, $args[2] ?? '', $args[3] ?? '', $args[4] ?? '' );
                     break;
                 case 'vscode_provision':
                     $r = $this->provision( $user );
-                    $reply = is_array( $r ) ? $r : [ 'ok' => true ];
+                    $reply = $r === true ? [ 'ok' => true ] : [ 'ok' => false, 'error' => (string) $r ];
                     break;
                 case 'vscode_provision_all':
                     $reply = $this->provision_all();
@@ -345,24 +289,13 @@ if ( ! class_exists( 'VSCode' ) ) {
         }
 
         private function hc( $cmd ) {
-            // bin_actions=1 makes Hestia's local.conf skip pluginable hooks: the IDE
-            // domain is ours, other plugins must not enforce their policies on it.
+            // bin_actions=1 makes Hestia's local.conf skip pluginable hooks.
             return shell_exec( 'bin_actions=1 /usr/local/hestia/bin/' . $cmd . ' 2>&1' );
         }
 
         public function get_base_domain() {
-            global $hcpp;
-            if ( ! property_exists( $hcpp, 'domain' ) || ! $hcpp->domain ) {
-                $d = trim( (string) shell_exec( 'hostname -d 2>/dev/null' ) );
-                if ( ! self::valid_domain( $d ) ) {
-                    $fqdn = trim( (string) shell_exec( 'hostname -f 2>/dev/null' ) );
-                    $parts = explode( '.', $fqdn );
-                    array_shift( $parts );
-                    $d = implode( '.', $parts );
-                }
-                $hcpp->domain = $d;
-            }
-            return $hcpp->domain;
+            $d = trim( (string) shell_exec( 'hostname -d 2>/dev/null' ) );
+            return self::valid_domain( $d ) ? $d : '';
         }
 
         public function get_state( $user ) {
@@ -373,14 +306,25 @@ if ( ! class_exists( 'VSCode' ) ) {
         }
 
         private function save_state( $user, $state ) {
-            if ( ! is_dir( self::STATE_DIR ) ) {
-                @mkdir( self::STATE_DIR, 0700, true );
-            }
+            if ( ! is_dir( self::STATE_DIR ) ) @mkdir( self::STATE_DIR, 0700, true );
             $file = self::STATE_DIR . '/' . $user . '.json';
             file_put_contents( $file, json_encode( $state, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES ) . "\n" );
             @chmod( $file, 0600 );
             @chown( $file, 'root' );
             @chgrp( $file, 'root' );
+        }
+
+        private function read_panels() {
+            $f = self::STATE_DIR . '/panels.json';
+            if ( ! is_file( $f ) ) return [];
+            $d = json_decode( (string) @file_get_contents( $f ), true );
+            return is_array( $d ) ? $d : [];
+        }
+
+        private function write_panels( $panels ) {
+            if ( ! is_dir( self::STATE_DIR ) ) @mkdir( self::STATE_DIR, 0700, true );
+            file_put_contents( self::STATE_DIR . '/panels.json', json_encode( $panels ) . "\n" );
+            @chmod( self::STATE_DIR . '/panels.json', 0600 );
         }
 
         private function user_info( $user ) {
@@ -398,8 +342,8 @@ if ( ! class_exists( 'VSCode' ) ) {
             return is_array( $apps ) ? $apps : [];
         }
 
-        private function app_status( $user, $base ) {
-            $name = self::app_name( $user, $base );
+        private function app_status( $user ) {
+            $name = self::app_name( $user );
             foreach ( $this->pm2_apps( $user ) as $a ) {
                 if ( isset( $a['name'] ) && $a['name'] === $name ) {
                     return (string) ( $a['pm2_env']['status'] ?? '' );
@@ -408,40 +352,31 @@ if ( ! class_exists( 'VSCode' ) ) {
             return '';
         }
 
-        private function start_app( $user, $base ) {
+        private function start_app( $user ) {
             global $hcpp;
-            $domain = self::vscode_domain( $user, $base );
-            $name = self::app_name( $user, $base );
-            $config = "/home/$user/web/$domain/vscode.config.js";
+            $name = self::app_name( $user );
+            $config = self::app_dir( $user ) . '/vscode.config.js';
             if ( ! is_file( $config ) ) return false;
-            if ( $this->app_status( $user, $base ) === 'online' ) return true;
-            $status = $this->app_status( $user, $base );
+            $status = $this->app_status( $user );
+            if ( $status === 'online' ) return true;
             if ( $status !== '' ) {
                 $hcpp->runuser( $user, 'pm2 restart ' . escapeshellarg( $name ) . ' >/dev/null 2>&1' );
             } else {
                 $hcpp->runuser( $user, 'pm2 start ' . escapeshellarg( $config ) . ' >/dev/null 2>&1' );
             }
-            // wait for the unix socket to appear so the first browser hit does not 502
             $sock = self::RUN_DIR . "/$user/" . self::SOCK;
             for ( $i = 0; $i < 60; $i++ ) {
-                if ( file_exists( $sock ) && $this->app_status( $user, $base ) === 'online' ) break;
+                if ( file_exists( $sock ) && $this->app_status( $user ) === 'online' ) break;
                 usleep( 250000 );
             }
-            return $this->app_status( $user, $base ) === 'online';
+            return $this->app_status( $user ) === 'online';
         }
 
-        private function stop_app( $user, $base = null ) {
+        private function stop_app( $user ) {
             global $hcpp;
-            if ( $base === null ) $base = $this->get_base_domain();
             if ( ! self::valid_user( $user ) ) return;
-            $state = $this->get_state( $user );
-            if ( ! empty( $state['domain'] ) ) {
-                $domain = $state['domain'];
-            } else {
-                $domain = self::vscode_domain( $user, $base );
-            }
-            $name = 'vscode | ' . $domain;
-            if ( $this->app_status( $user, $base ) !== '' ) {
+            $name = self::app_name( $user );
+            if ( $this->app_status( $user ) !== '' ) {
                 $hcpp->runuser( $user, 'pm2 stop ' . escapeshellarg( $name ) . ' >/dev/null 2>&1' );
             }
         }
@@ -470,16 +405,10 @@ if ( ! class_exists( 'VSCode' ) ) {
             return $files;
         }
 
-        /**
-         * Create a token file bound to a Hestia session.
-         */
         private function add_token( $user, $sid, $session_user ) {
             $dir = $this->run_dir( $user );
             $token = self::new_token();
             $file = $dir . '/' . $token;
-            // Hestia's v-log-user-logout receives the session's CSRF token, not the
-            // PHP session id: remember both (the id finds the session file, the
-            // token matches the logout event).
             $text = @file_get_contents( self::session_path( $sid ) );
             $data = self::parse_session( (string) $text );
             $csrf = isset( $data['token'] ) ? (string) $data['token'] : '';
@@ -490,9 +419,6 @@ if ( ! class_exists( 'VSCode' ) ) {
             return $token;
         }
 
-        /**
-         * Delete token files (all, or only those bound to $sid).
-         */
         public function revoke_tokens( $user, $sid = null ) {
             $left = 0;
             foreach ( $this->token_files( $user ) as $f ) {
@@ -532,234 +458,85 @@ if ( ! class_exists( 'VSCode' ) ) {
         }
 
         /**
-         * Ensure the per-user domain, SSL, nginx include, code-server files and tmpfiles entry.
-         * Returns true or an error string.
+         * Which Hestia web domain is the control panel reached at? Try the host
+         * the request came in on, then the machine's FQDN. Returns [domain, owner].
          */
-        public function provision( $user ) {
-            global $hcpp;
-            $base = $this->get_base_domain();
-            if ( ! self::valid_user( $user ) || $user === 'admin' ) return 'invalid user';
-            if ( ! self::valid_domain( $base ) ) return 'no base domain';
-            $u = $this->user_info( $user );
-            if ( $u === null ) return 'unknown user';
-            if ( ( $u['SHELL'] ?? '' ) !== 'bash' ) return 'user has no shell access';
-            if ( ( $u['SUSPENDED'] ?? 'no' ) === 'yes' ) return 'user is suspended';
-            if ( ! is_file( self::CS_DIR . '/.version' ) ) return 'code-server is not installed';
-            $domain = self::vscode_domain( $user, $base );
+        private function find_panel_domain( $host = '' ) {
+            $cands = [];
+            $h = strtolower( trim( (string) $host ) );
+            if ( $h !== '' && self::valid_domain( $h ) ) $cands[] = $h;
+            $fqdn = strtolower( trim( (string) shell_exec( 'hostname -f 2>/dev/null' ) ) );
+            if ( self::valid_domain( $fqdn ) ) $cands[] = $fqdn;
+            foreach ( array_unique( $cands ) as $c ) {
+                $owner = trim( (string) $this->hc( 'v-search-domain-owner ' . escapeshellarg( $c ) . ' web' ) );
+                if ( self::valid_user( $owner ) && is_dir( "/home/$owner/conf/web/$c" ) ) {
+                    return [ $c, $owner ];
+                }
+            }
+            return null;
+        }
 
-            $state = $this->get_state( $user );
-            $state['domain'] = $domain;
+        /**
+         * Rewrite every panel domain's include file from the per-user state
+         * files, and drop include files of panel domains that are no longer used.
+         */
+        private function write_includes() {
+            $groups = [];
+            foreach ( (array) glob( self::STATE_DIR . '/*.json' ) as $f ) {
+                $user = basename( $f, '.json' );
+                if ( ! self::valid_user( $user ) ) continue;
+                $s = $this->get_state( $user );
+                if ( empty( $s['panel'] ) || ! self::valid_domain( $s['panel'] ) ) continue;
+                $panel = $s['panel'];
+                if ( ! isset( $groups[ $panel ] ) ) $groups[ $panel ] = [ 'owner' => (string) ( $s['owner'] ?? '' ), 'users' => [] ];
+                $groups[ $panel ]['users'][] = $user;
+            }
+            $panels = [];
             $changed = false;
-
-            // 1. The Hestia web domain (hidden from the Websites list)
-            $domains = $hcpp->run( "v-list-web-domains $user json" );
-            $exists = is_array( $domains ) && isset( $domains[ $domain ] );
-            if ( ! $exists ) {
-                $ips = $hcpp->run( "v-list-user-ips $user json" );
-                $ip = is_array( $ips ) ? array_key_first( $ips ) : '';
-                if ( ! filter_var( $ip, FILTER_VALIDATE_IP ) ) return 'no user IP';
-                $out = $this->hc( "v-add-web-domain $user $domain $ip yes none" );
-                if ( strpos( (string) $out, 'Error' ) !== false || ! is_dir( "/home/$user/conf/web/$domain" ) ) {
-                    $msg = trim( (string) $out );
-                    $hcpp->log( "VSCode: v-add-web-domain $user $domain failed: $msg" );
-                    $this->notify( "Could not create the IDE domain $domain for $user: $msg" );
-                    return 'cannot create IDE domain';
-                }
-                $this->fix_ownership( $user, $domain );
-                $changed = true;
-                $exists = true;
-            }
-            // Proxy template NodeApp (no php-fpm locations; our include overrides location /)
-            if ( $exists && $this->domain_proxy( $user, $domain ) !== 'NodeApp' ) {
-                $this->hc( "v-change-web-domain-proxy-tpl $user $domain NodeApp yes" );
-                $changed = true;
-            }
-
-            // 2. SSL
-            $ssl_conf = "/home/$user/conf/web/$domain/nginx.ssl.conf";
-            $ws = self::webscale_cert( $base );
-            if ( $ws ) {
-                if ( ! is_file( $ssl_conf ) ) {
-                    $r = $this->install_ssl( $user, $domain, false );
-                    if ( $r !== true ) return $r;
+            foreach ( $groups as $domain => $g ) {
+                $owner = $g['owner'];
+                if ( ! self::valid_user( $owner ) || ! is_dir( "/home/$owner/conf/web/$domain" ) ) continue;
+                sort( $g['users'] );
+                $conf = "# begin hcpp-vscode - generated; do not edit\n";
+                foreach ( $g['users'] as $u ) $conf .= self::include_conf( $u ) . "\n";
+                $conf .= self::denied_location();
+                $conf .= "# end hcpp-vscode\n";
+                foreach ( [ 'nginx.conf_vscode', 'nginx.ssl.conf_vscode' ] as $name ) {
+                    $file = "/home/$owner/conf/web/$domain/$name";
+                    $old = is_file( $file ) ? (string) @file_get_contents( $file ) : null;
+                    if ( $old === $conf ) continue;
+                    file_put_contents( $file, $conf );
+                    @chmod( $file, 0644 );
+                    @chown( $file, $owner );
+                    @chgrp( $file, $owner );
                     $changed = true;
                 }
-                $res = $this->repoint_ssl( $user, $domain, $ws );
-                if ( $res ) $changed = true;
-                if ( ( $state['cert_source'] ?? '' ) !== 'webscale' || ( $state['fingerprint'] ?? '' ) !== $ws['fingerprint'] ) {
-                    $state['cert_source'] = 'webscale';
-                    $state['zone'] = $ws['zone'];
-                    $state['fingerprint'] = $ws['fingerprint'];
-                }
-                if ( ! is_file( "/home/$user/conf/web/$domain/nginx.forcessl.conf" ) ) {
-                    $this->hc( "v-add-web-domain-ssl-force $user $domain no" );
-                    $changed = true;
-                }
-            } else {
-                if ( ! is_file( $ssl_conf ) ) {
-                    $r = $this->install_ssl( $user, $domain, true );
-                    if ( $r !== true ) return $r;
-                    $changed = true;
-                }
-                if ( ! is_file( "/home/$user/conf/web/$domain/nginx.forcessl.conf" ) ) {
-                    $this->hc( "v-add-web-domain-ssl-force $user $domain no" );
-                    $changed = true;
+                $panels[ $domain ] = $owner;
+            }
+            foreach ( $this->read_panels() as $domain => $owner ) {
+                if ( isset( $panels[ $domain ] ) ) continue;
+                if ( ! self::valid_domain( $domain ) || ! self::valid_user( $owner ) ) continue;
+                foreach ( [ 'nginx.conf_vscode', 'nginx.ssl.conf_vscode' ] as $name ) {
+                    $file = "/home/$owner/conf/web/$domain/$name";
+                    if ( is_file( $file ) ) { @unlink( $file ); $changed = true; }
                 }
             }
-
-            // 3. nginx include (auth gate + proxy to the unix socket)
-            $changed = $this->write_include( $user, $domain ) || $changed;
-
-            // 4. code-server files
-            $changed = $this->write_app_files( $user, $domain, $base ) || $changed;
-
-            // 5. run dir + tmpfiles
-            $this->run_dir( $user );
-            $tf = self::TMPFILES . "/hcpp-vscode-$user.conf";
-            $tfc = self::tmpfiles_conf( $user );
-            if ( ! is_file( $tf ) || file_get_contents( $tf ) !== $tfc ) {
-                file_put_contents( $tf, $tfc );
-                @chmod( $tf, 0644 );
-            }
-
-            // install_ssl()/repoint_ssl() may have saved newer fields; keep those
-            $state = array_merge( $state, $this->get_state( $user ) );
-            if ( $ws ) {
-                $state['cert_source'] = 'webscale';
-                $state['zone'] = $ws['zone'];
-                $state['fingerprint'] = $ws['fingerprint'];
-            }
-            if ( empty( $state['cert_source'] ) ) {
-                $pem = "/home/$user/conf/web/$domain/ssl/$domain.pem";
-                if ( is_file( $pem ) ) {
-                    $state['cert_source'] = $this->is_selfsigned( $pem ) ? 'selfsigned' : 'letsencrypt';
-                }
-            }
-            $this->save_state( $user, $state );
+            $this->write_panels( $panels );
             if ( $changed ) $this->nginx_reload();
-            return true;
-        }
-
-        private function is_selfsigned( $pem ) {
-            $info = @openssl_x509_parse( (string) @file_get_contents( $pem ) );
-            if ( ! is_array( $info ) ) return false;
-            return ( $info['issuer'] ?? [] ) == ( $info['subject'] ?? [] );
-        }
-
-        private function fix_ownership( $user, $domain ) {
-            foreach ( [ "/home/$user/conf/web/$domain", "/home/$user/web/$domain" ] as $d ) {
-                if ( is_dir( $d ) ) shell_exec( 'chown -R ' . escapeshellarg( $user . ':' . $user ) . ' ' . escapeshellarg( $d ) );
-            }
-        }
-
-        private function domain_proxy( $user, $domain ) {
-            $file = "/usr/local/hestia/data/users/$user/web.conf";
-            if ( ! is_file( $file ) ) return '';
-            foreach ( (array) file( $file ) as $line ) {
-                if ( strpos( $line, "DOMAIN='$domain'" ) === 0 && preg_match( "/PROXY='([^']*)'/", $line, $m ) ) {
-                    return $m[1];
-                }
-            }
-            return '';
-        }
-
-        /**
-         * Install SSL on the IDE domain: native Let's Encrypt when $try_le, else a
-         * placeholder self-signed certificate (webscale wildcard gets repointed after).
-         */
-        private function install_ssl( $user, $domain, $try_le ) {
-            global $hcpp;
-            $ssl_conf = "/home/$user/conf/web/$domain/nginx.ssl.conf";
-            $state = $this->get_state( $user );
-
-            if ( $try_le ) {
-                $last = (int) ( $state['last_le_attempt'] ?? 0 );
-                $tried = false;
-                if ( time() - $last >= self::LE_RETRY ) {
-                    $tried = true;
-                    $state['last_le_attempt'] = time();
-                    $this->save_state( $user, $state );
-                    shell_exec( 'bin_actions=1 timeout 120 /usr/local/hestia/bin/v-add-letsencrypt-domain ' . escapeshellarg( $user ) . ' ' . escapeshellarg( $domain ) . ' 2>&1' );
-                    $pem = "/home/$user/conf/web/$domain/ssl/$domain.pem";
-                    if ( is_file( $ssl_conf ) && is_file( $pem ) && ! $this->is_selfsigned( $pem ) ) {
-                        $state['cert_source'] = 'letsencrypt';
-                        $this->save_state( $user, $state );
-                        $this->fix_ownership( $user, $domain );
-                        return true;
-                    }
-                }
-                if ( ! is_file( $ssl_conf ) ) $this->selfsigned( $user, $domain );
-                $state['cert_source'] = 'selfsigned';
-                $this->save_state( $user, $state );
-                if ( ! is_file( $ssl_conf ) ) {
-                    $hcpp->log( "VSCode: could not enable SSL for $domain" );
-                    return 'cannot enable SSL (add DNS for ' . $domain . ' and re-run)';
-                }
-                if ( $tried ) {
-                    $this->notify( "SSL for $domain is self-signed until DNS for it points at this server; the plugin retries Let's Encrypt hourly." );
-                }
-                return true;
-            }
-            // placeholder self-signed for the webscale repoint
-            $this->selfsigned( $user, $domain );
-            if ( ! is_file( $ssl_conf ) ) return 'cannot enable SSL for ' . $domain;
-            return true;
-        }
-
-        private function selfsigned( $user, $domain ) {
-            $tmp = '/tmp/vscode-ssl-' . $user . '-' . getmypid();
-            @mkdir( $tmp, 0700, true );
-            shell_exec( 'openssl req -x509 -newkey rsa:2048 -nodes -keyout ' . escapeshellarg( "$tmp/$domain.key" ) .
-                ' -out ' . escapeshellarg( "$tmp/$domain.crt" ) . ' -days 3650 -subj ' . escapeshellarg( "/CN=$domain" ) . ' 2>&1' );
-            $this->hc( "v-add-web-domain-ssl $user $domain $tmp no" );
-            shell_exec( 'rm -rf ' . escapeshellarg( $tmp ) );
-            $this->fix_ownership( $user, $domain );
-        }
-
-        /**
-         * Point the domain's nginx.ssl.conf at the webscale wildcard. Returns true if changed.
-         */
-        private function repoint_ssl( $user, $domain, $ws ) {
-            global $hcpp;
-            $file = "/home/$user/conf/web/$domain/nginx.ssl.conf";
-            if ( ! is_file( $file ) ) return false;
-            $text = (string) @file_get_contents( $file );
-            list( $changed, $new ) = self::repoint_ssl_conf( $text, $ws['cert'], $ws['key'] );
-            if ( ! $changed ) return false;
-            $backup = $text;
-            if ( file_put_contents( $file, $new ) === false ) return false;
-            $this->fix_ownership( $user, $domain );
-            exec( '/usr/sbin/nginx -t 2>&1', $out, $rc );
-            if ( $rc !== 0 ) {
-                file_put_contents( $file, $backup );
-                $hcpp->log( 'VSCode: nginx -t failed after ssl repoint: ' . implode( ' ', $out ) );
-                return false;
-            }
-            $hcpp->log( "VSCode: repointed $domain ssl to the webscale wildcard" );
-            return true;
-        }
-
-        private function write_include( $user, $domain ) {
-            $conf = self::include_conf( $user );
-            $changed = false;
-            foreach ( [ 'nginx.conf_vscode', 'nginx.ssl.conf_vscode' ] as $name ) {
-                $file = "/home/$user/conf/web/$domain/$name";
-                $old = is_file( $file ) ? (string) @file_get_contents( $file ) : '';
-                if ( $old === $conf ) continue;
-                file_put_contents( $file, $conf );
-                @chmod( $file, 0644 );
-                @chown( $file, $user );
-                @chgrp( $file, $user );
-                $changed = true;
-            }
             return $changed;
         }
 
-        private function write_app_files( $user, $domain, $base ) {
+        private function write_app_files( $user ) {
+            $app = self::app_dir( $user );
+            if ( ! is_dir( $app ) ) {
+                @mkdir( $app, 0750, true );
+                @chown( $app, $user );
+                @chgrp( $app, $user );
+            }
             $changed = false;
             $files = [
-                "/home/$user/web/$domain/code-server.yaml" => self::code_server_yaml( $user ),
-                "/home/$user/web/$domain/vscode.config.js" => self::pm2_config_js( $user, $base ),
+                $app . '/code-server.yaml' => self::code_server_yaml( $user ),
+                $app . '/vscode.config.js' => self::pm2_config_js( $user ),
             ];
             foreach ( $files as $file => $content ) {
                 $old = is_file( $file ) ? (string) @file_get_contents( $file ) : '';
@@ -773,29 +550,52 @@ if ( ! class_exists( 'VSCode' ) ) {
             return $changed;
         }
 
-        /**
-         * Provision the IDE domain for a user and return a launcher URL.
-         */
-        public function launch( $user, $sid, $domain = '' ) {
+        /** The per-user Hestia domain and PM2 app of the earlier (v2 draft) layout. */
+        private function cleanup_legacy( $user ) {
             global $hcpp;
-            if ( ! self::valid_user( $user ) ) return [ 'ok' => false, 'error' => 'invalid user' ];
-            if ( ! self::valid_session_id( $sid ) ) return [ 'ok' => false, 'error' => 'invalid session' ];
-            $p = $this->provision( $user );
-            if ( $p !== true ) return [ 'ok' => false, 'error' => (string) $p ];
-
             $base = $this->get_base_domain();
+            if ( $base === '' ) return;
+            $legacy = self::legacy_domain( $user, $base );
+            $domains = $hcpp->run( "v-list-web-domains $user json" );
+            if ( is_array( $domains ) && isset( $domains[ $legacy ] ) ) {
+                $this->hc( 'v-delete-web-domain ' . escapeshellarg( $user ) . ' ' . escapeshellarg( $legacy ) . ' yes' );
+            }
+            $old = 'vscode | ' . $legacy;
+            foreach ( $this->pm2_apps( $user ) as $a ) {
+                if ( isset( $a['name'] ) && $a['name'] === $old ) {
+                    $hcpp->runuser( $user, 'pm2 delete ' . escapeshellarg( $old ) . ' >/dev/null 2>&1' );
+                }
+            }
+        }
+
+        /**
+         * Provision a user: find the panel domain, record it in the state file,
+         * regenerate the panel include, write the code-server files, tmpfiles.
+         * Returns true or an error string.
+         */
+        public function provision( $user, $host = '' ) {
+            if ( ! self::valid_user( $user ) || $user === 'admin' ) return 'invalid user';
+            $u = $this->user_info( $user );
+            if ( $u === null ) return 'unknown user';
+            if ( ( $u['SHELL'] ?? '' ) !== 'bash' ) return 'user has no shell access';
+            if ( ( $u['SUSPENDED'] ?? 'no' ) === 'yes' ) return 'user is suspended';
+            if ( ! is_file( self::CS_DIR . '/.version' ) ) return 'code-server is not installed';
+            $panel = $this->find_panel_domain( $host );
+            if ( $panel === null ) return 'the Hestia panel host is not a Hestia web domain (no IDE location to add)';
+
+            $this->save_state( $user, [ 'panel' => $panel[0], 'owner' => $panel[1] ] );
+
+            $this->cleanup_legacy( $user );
+            $this->write_app_files( $user );
             $this->run_dir( $user );
-            $token = $this->add_token( $user, $sid, $user );
-            $ok = $this->start_app( $user, $base );
-            if ( ! $ok ) {
-                $hcpp->log( "VSCode: code-server did not start for $user" );
-                return [ 'ok' => false, 'error' => 'the IDE failed to start (see the NodeJS Apps log)' ];
+            $tf = self::TMPFILES . "/hcpp-vscode-$user.conf";
+            $tfc = self::tmpfiles_conf( $user );
+            if ( ! is_file( $tf ) || file_get_contents( $tf ) !== $tfc ) {
+                file_put_contents( $tf, $tfc );
+                @chmod( $tf, 0644 );
             }
-            $folder = '';
-            if ( self::valid_domain( $domain ) && is_dir( "/home/$user/web/$domain" ) ) {
-                $folder = "/home/$user/web/$domain";
-            }
-            return [ 'ok' => true, 'url' => self::launcher_url( $user, $base, $token, $folder ) ];
+            $this->write_includes();
+            return true;
         }
 
         public function provision_all() {
@@ -813,16 +613,45 @@ if ( ! class_exists( 'VSCode' ) ) {
             return [ 'ok' => true, 'users' => $out ];
         }
 
+        /**
+         * Provision and return everything the launcher page needs: the IDE URL
+         * and the gate cookie to set (the page is on the same host as the IDE).
+         */
+        public function launch( $user, $sid, $domain = '', $host = '' ) {
+            if ( ! self::valid_user( $user ) ) return [ 'ok' => false, 'error' => 'invalid user' ];
+            if ( ! self::valid_session_id( $sid ) ) return [ 'ok' => false, 'error' => 'invalid session' ];
+            $p = $this->provision( $user, $host );
+            if ( $p !== true ) return [ 'ok' => false, 'error' => (string) $p ];
+
+            $state = $this->get_state( $user );
+            $panel = (string) ( $state['panel'] ?? '' );
+            if ( ! self::valid_domain( $panel ) ) return [ 'ok' => false, 'error' => 'no panel domain' ];
+            $this->run_dir( $user );
+            $token = $this->add_token( $user, $sid, $user );
+            if ( ! $this->start_app( $user ) ) {
+                return [ 'ok' => false, 'error' => 'the IDE failed to start (see the NodeJS Apps log)' ];
+            }
+            $folder = '';
+            if ( self::valid_domain( $domain ) && is_dir( "/home/$user/web/$domain" ) ) {
+                $folder = "/home/$user/web/$domain";
+            }
+            return [
+                'ok' => true,
+                'url' => self::launcher_url( $panel, $user, $folder ),
+                'cookie_name' => self::cookie_name( $user ),
+                'cookie_value' => $token,
+                'cookie_path' => self::ide_path( $user ),
+            ];
+        }
+
         public function status( $user ) {
-            $base = $this->get_base_domain();
             $state = $this->get_state( $user );
             return [
                 'ok' => true,
-                'domain' => self::vscode_domain( $user, $base ),
-                'app' => $this->app_status( $user, $base ),
+                'panel' => $state['panel'] ?? '',
+                'url' => ! empty( $state['panel'] ) ? self::launcher_url( $state['panel'], $user ) : '',
+                'app' => $this->app_status( $user ),
                 'tokens' => count( $this->token_files( $user ) ),
-                'cert_source' => $state['cert_source'] ?? '',
-                'sweep' => date( 'c' ),
             ];
         }
 
@@ -861,49 +690,49 @@ if ( ! class_exists( 'VSCode' ) ) {
             @unlink( self::TMPFILES . "/hcpp-vscode-$user.conf" );
             @unlink( self::STATE_DIR . "/$user.json" );
             shell_exec( 'rm -rf ' . escapeshellarg( self::RUN_DIR . "/$user" ) );
+            $this->write_includes();
             return $args;
         }
 
         public function hcpp_plugin_disabled( $plugin ) {
             if ( $plugin !== 'vscode' ) return $plugin;
-            $base = $this->get_base_domain();
             $changed = false;
             foreach ( (array) glob( self::STATE_DIR . '/*.json' ) as $f ) {
                 $user = basename( $f, '.json' );
                 if ( ! self::valid_user( $user ) ) continue;
-                $this->stop_app( $user, $base );
+                $this->stop_app( $user );
                 $this->revoke_tokens( $user );
-                $state = $this->get_state( $user );
-                $domain = $state['domain'] ?? self::vscode_domain( $user, $base );
+            }
+            foreach ( $this->read_panels() as $domain => $owner ) {
+                if ( ! self::valid_domain( $domain ) || ! self::valid_user( $owner ) ) continue;
                 foreach ( [ 'nginx.conf_vscode', 'nginx.ssl.conf_vscode' ] as $name ) {
-                    $p = "/home/$user/conf/web/$domain/$name";
-                    if ( is_file( $p ) || is_link( $p ) ) { @unlink( $p ); $changed = true; }
+                    $p = "/home/$owner/conf/web/$domain/$name";
+                    if ( is_file( $p ) ) { @unlink( $p ); $changed = true; }
                 }
             }
+            $this->write_panels( [] );
             shell_exec( 'rm -rf ' . escapeshellarg( self::RUN_DIR ) );
             if ( $changed ) $this->nginx_reload();
             return $plugin;
         }
 
         public function hcpp_rebooted( $args = null ) {
-            // Lazy start only: /run is fresh after a reboot; nothing to start.
             return $args;
         }
 
         /**
          * Every 5 minutes: drop tokens whose Hestia session is gone or expired,
-         * stop idle IDE instances, keep an active Hestia session alive while a
-         * browser connection to the IDE is open, and maintain SSL.
+         * stop idle IDE instances, and keep an active Hestia session alive while
+         * a browser connection to the IDE is open.
          */
         public function sweep() {
             global $hcpp;
-            $base = $this->get_base_domain();
             foreach ( (array) glob( self::RUN_DIR . '/*', GLOB_ONLYDIR ) as $dir ) {
                 $user = basename( $dir );
                 if ( ! self::valid_user( $user ) ) continue;
                 $u = $this->user_info( $user );
                 if ( $u === null || ( $u['SHELL'] ?? '' ) !== 'bash' || ( $u['SUSPENDED'] ?? 'no' ) === 'yes' ) {
-                    $this->stop_app( $user, $base );
+                    $this->stop_app( $user );
                     $this->revoke_tokens( $user );
                     shell_exec( 'rm -rf ' . escapeshellarg( $dir ) );
                     continue;
@@ -929,37 +758,11 @@ if ( ! class_exists( 'VSCode' ) ) {
                 if ( $valid > 0 ) {
                     $hb = "/home/$user/.local/share/code-server/heartbeat";
                     if ( is_file( $hb ) && ( time() - (int) filemtime( $hb ) ) <= 120 ) {
-                        foreach ( $sids as $sfile ) {
-                            self::session_refresh( $sfile, time() );
-                        }
+                        foreach ( $sids as $sfile ) self::session_refresh( $sfile, time() );
                     }
-                } else {
-                    if ( $this->app_status( $user, $base ) !== '' ) {
-                        $hcpp->log( "VSCode: stopping IDE for $user (no live session)" );
-                        $this->stop_app( $user, $base );
-                    }
-                }
-                // SSL maintenance (webscale cert rotation / LE retry while self-signed)
-                $state = $this->get_state( $user );
-                if ( ! empty( $state['domain'] ) ) {
-                    $domain = $state['domain'];
-                    $ws = self::webscale_cert( $base );
-                    if ( $ws ) {
-                        if ( ( $state['fingerprint'] ?? '' ) !== $ws['fingerprint'] ) {
-                            $ch = $this->repoint_ssl( $user, $domain, $ws );
-                            if ( $ch ) $this->nginx_reload();
-                            $state['cert_source'] = 'webscale';
-                            $state['zone'] = $ws['zone'];
-                            $state['fingerprint'] = $ws['fingerprint'];
-                            $this->save_state( $user, $state );
-                        }
-                    } elseif ( ( $state['cert_source'] ?? '' ) === 'selfsigned' ) {
-                        $last = (int) ( $state['last_le_attempt'] ?? 0 );
-                        if ( time() - $last >= self::LE_RETRY && is_file( "/home/$user/conf/web/$domain/nginx.ssl.conf" ) ) {
-                            $r = $this->install_ssl( $user, $domain, true );
-                            if ( $r === true ) $this->nginx_reload();
-                        }
-                    }
+                } elseif ( $this->app_status( $user ) !== '' ) {
+                    $hcpp->log( "VSCode: stopping IDE for $user (no live session)" );
+                    $this->stop_app( $user );
                 }
             }
         }
@@ -981,12 +784,8 @@ if ( ! class_exists( 'VSCode' ) ) {
         public function hcpp_list_web_xpath( $xpath ) {
             $user = $this->panel_context();
             if ( $user === null ) return $xpath;
-            $base = $this->get_base_domain();
             $doc = $xpath->document;
-
-            // The domain link lives in the heading cell; the row is its ancestor div.
             $links = $xpath->query( '//div[contains(@class,"units-table-heading-cell")]/a[contains(@href,"/edit/web/")]' );
-            $hide = [];
             foreach ( $links as $a ) {
                 // Hestia's tohtml() HTML5-encodes query strings (&equals; &period; ...),
                 // and libxml only decodes the HTML4 entities: decode before matching.
@@ -1001,12 +800,6 @@ if ( ! class_exists( 'VSCode' ) ) {
                     $row = $row->parentNode;
                 }
                 if ( ! $row || $row->nodeType !== XML_ELEMENT_NODE ) continue;
-
-                // Hide the IDE's own vscode-<user>.<base> domain from the websites list
-                if ( strpos( $domain, 'vscode-' ) === 0 && substr( $domain, -strlen( '.' . $base ) ) === '.' . $base ) {
-                    $hide[] = $row;
-                    continue;
-                }
                 $uls = $xpath->query( './/ul[contains(@class,"units-table-row-actions")]', $row );
                 $ul = $uls->item( 0 );
                 if ( ! $ul ) continue;
@@ -1026,16 +819,12 @@ if ( ! class_exists( 'VSCode' ) ) {
                 $la->appendChild( $ic );
                 $la->appendChild( $sp );
                 $li->appendChild( $la );
-                // insert before the pencil (edit) action when present, else append
                 $pencil = null;
                 foreach ( $xpath->query( './li[contains(@class,"units-table-row-action")]', $ul ) as $item ) {
                     if ( strpos( $item->C14N(), '/edit/web/' ) !== false ) { $pencil = $item; break; }
                 }
                 if ( $pencil ) $ul->insertBefore( $li, $pencil );
                 else $ul->appendChild( $li );
-            }
-            foreach ( $hide as $row ) {
-                if ( $row->parentNode ) $row->parentNode->removeChild( $row );
             }
             return $xpath;
         }
