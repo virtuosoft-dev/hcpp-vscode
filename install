@@ -16,7 +16,8 @@ apt-get update -qq || warn "apt-get update failed"
 # ---------------------------------------------------------------------------
 # Xdebug: one extra php-fpm profile per installed PHP version
 # ---------------------------------------------------------------------------
-PHP_VERSIONS=$("$HESTIA_BIN/v-list-sys-php" json 2>/dev/null | tr -d '[]", \t' | tr '\n,' '  ' || true)
+# v-list-sys-php also lists our own <ver>xdbg profiles (they stay selectable in Hestia): keep plain versions only
+PHP_VERSIONS=$("$HESTIA_BIN/v-list-sys-php" json 2>/dev/null | tr -d '[]", \t' | tr '\n,' '  ' | tr ' ' '\n' | grep -E '^[0-9]+\.[0-9]+$' | sort -u | tr '\n' ' ' || true)
 if [ -z "$PHP_VERSIONS" ]; then
     PHP_VERSIONS=$(ls /etc/php 2>/dev/null | grep -E '^[0-9]+\.[0-9]+$' | tr '\n' ' ' || true)
 fi

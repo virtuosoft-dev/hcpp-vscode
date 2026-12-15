@@ -20,7 +20,8 @@ if ( ! class_exists( 'VSCode' ) ) {
         const CS_DIR      = '/opt/code-server';
         const SOCK        = 'ide.sock';
         const TMPFILES    = '/usr/lib/tmpfiles.d';
-        const WS_CERTS    = '/usr/local/hestia/data/hcpp/webscale/certs';
+        const WS_CERTS    = '/usr/local/hestia/data/webscale/certs';
+        const WS_CERTS_OLD = '/usr/local/hestia/data/hcpp/webscale/certs';
         const IDLE        = 900;   // seconds without a browser connection before code-server exits
         const LE_RETRY    = 3600;  // seconds between Let's Encrypt attempts while falling back
 
@@ -265,10 +266,16 @@ if ( ! class_exists( 'VSCode' ) ) {
          * Returns [ zone, cert, key, fingerprint ].
          */
         public static function webscale_cert( $base, $certs_dir = null ) {
-            if ( $certs_dir === null ) $certs_dir = self::WS_CERTS;
             $base = strtolower( trim( (string) $base ) );
             if ( ! self::valid_domain( $base ) ) return null;
-            $dir = rtrim( $certs_dir, '/' ) . '/' . $base;
+            // WebScale stores shared wildcards per zone: <data dir>/certs/<zone>/{fullchain,privkey}.pem
+            // (older builds kept them below data/hcpp/webscale)
+            $dirs = $certs_dir === null ? [ self::WS_CERTS, self::WS_CERTS_OLD ] : [ $certs_dir ];
+            $dir = '';
+            foreach ( $dirs as $d ) {
+                if ( is_file( rtrim( $d, '/' ) . '/' . $base . '/fullchain.pem' ) ) { $dir = rtrim( $d, '/' ) . '/' . $base; break; }
+            }
+            if ( $dir === '' ) return null;
             $cert = $dir . '/fullchain.pem';
             $key  = $dir . '/privkey.pem';
             if ( ! is_file( $cert ) || ! is_file( $key ) ) return null;
@@ -617,6 +624,11 @@ if ( ! class_exists( 'VSCode' ) ) {
 
             // install_ssl()/repoint_ssl() may have saved newer fields; keep those
             $state = array_merge( $state, $this->get_state( $user ) );
+            if ( $ws ) {
+                $state['cert_source'] = 'webscale';
+                $state['zone'] = $ws['zone'];
+                $state['fingerprint'] = $ws['fingerprint'];
+            }
             if ( empty( $state['cert_source'] ) ) {
                 $pem = "/home/$user/conf/web/$domain/ssl/$domain.pem";
                 if ( is_file( $pem ) ) {
