@@ -52,6 +52,7 @@ ok( strpos( $c, "location ^~ /vscode/bob/ {\n    auth_request /vscode/bob/__auth
 ok( strpos( $c, "proxy_pass http://unix:/run/vscode/bob/ide.sock:/;" ) !== false, 'include: socket upstream with prefix stripped' );
 ok( strpos( $c, "proxy_redirect ~^(/.*)\$ /vscode/bob\$1;" ) !== false, 'include: redirects keep the prefix' );
 ok( strpos( $c, "proxy_set_header Upgrade \$http_upgrade;" ) !== false, 'include: websocket proxy' );
+ok( strpos( $c, "add_header Upgrade \$http_upgrade always;" ) !== false, 'include: restores the Upgrade header on 101 (Hestia templates proxy_hide_header it)' );
 ok( substr_count( $c, 'open_file_cache off;' ) === 1, 'include: revocation is immediate' );
 ok( strpos( $c, "__login" ) === false, 'include: no login endpoint needed (the panel page sets the cookie)' );
 ok( strpos( $c, 'location / {' ) === false, 'include: never defines a root location' );

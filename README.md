@@ -47,7 +47,7 @@ For each non-admin user whose shell is `bash`, on first provision:
 
 code-server runs as the user through that user's PM2, so it appears in the **NodeJS Apps** list (Restart, Stop, Start and Log work there) and cannot touch other users' homes or processes. It is not `pm2 save`d: it is started lazily from the launcher and stays stopped after an idle exit instead of respawning. Its HTTP listener is a unix socket (`/run/vscode/<user>/ide.sock`, mode 666 inside a `0750 <user>:www-data` directory) rather than a TCP port, so other local users cannot connect to it directly.
 
-code-server does not support a base path of its own. The nginx proxy strips the `/vscode/<user>/` prefix (trailing slash on the `proxy_pass` URI), so code-server sees `/` and its relative URLs keep working; the `proxy_redirect` in the same location keeps the prefix on any absolute redirect, and the PM2 app sets `VSCODE_PROXY_URI=/vscode/<user>/proxy/{{port}}` so the port panel's forwarded links stay under the prefix too.
+code-server does not support a base path of its own. The nginx proxy strips the `/vscode/<user>/` prefix (trailing slash on the `proxy_pass` URI), so code-server sees `/` and its relative URLs keep working; the `proxy_redirect` in the same location keeps the prefix on any absolute redirect, and the PM2 app sets `VSCODE_PROXY_URI=/vscode/<user>/proxy/{{port}}` so the port panel's forwarded links stay under the prefix too. Hestia's web templates set `proxy_hide_header Upgrade;` at server level, which strips `Upgrade: websocket` from the upstream 101 response and makes browsers abort the WebSocket handshake (close 1006); the location re-adds the header (`add_header Upgrade $http_upgrade always;`) for upgrade requests only.
 
 ## Access and session model
 

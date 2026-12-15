@@ -131,6 +131,10 @@ if ( ! class_exists( 'VSCode' ) ) {
             $c .= "    proxy_set_header Host \$host;\n";
             $c .= "    proxy_set_header Upgrade \$http_upgrade;\n";
             $c .= "    proxy_set_header Connection \"upgrade\";\n";
+            // Hestia's web templates set proxy_hide_header Upgrade, which strips the
+            // Upgrade header from the upstream 101 response; browsers then abort the
+            // WebSocket handshake (1006). Put it back for upgrade requests only.
+            $c .= "    add_header Upgrade \$http_upgrade always;\n";
             $c .= "    proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;\n";
             $c .= "    proxy_set_header X-Forwarded-Proto \$scheme;\n";
             $c .= "    proxy_redirect ~^(/.*)\$ $path\$1;\n";
